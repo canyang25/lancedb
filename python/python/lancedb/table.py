@@ -474,7 +474,7 @@ def _update_value_to_sql(value: Any, dtype: Optional[pa.DataType]) -> str:
     cast to a map. Walk the destination type so nested map fields and list items
     get the same treatment. Models are dumped first so serializers still run.
     """
-    if dtype is None or value is None:
+    if dtype is None or value is None or not _type_contains_map(dtype):
         return value_to_sql(value)
     if isinstance(value, pa.Scalar):
         return value_to_sql(value)
@@ -487,7 +487,8 @@ def _update_value_to_sql(value: Any, dtype: Optional[pa.DataType]) -> str:
         if pydantic is not None and isinstance(value, pydantic.BaseModel):
             from .pydantic import model_to_dict
 
-            value = model_to_dict(value)
+            # LanceModel schemas use Python field names, not serialization aliases.
+            value = model_to_dict(value, by_alias=False)
 
     if pa.types.is_map(dtype) and isinstance(value, Mapping):
         keys = list(value.keys())
