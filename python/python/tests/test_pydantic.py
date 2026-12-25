@@ -6,7 +6,7 @@ import sys
 import warnings
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Literal, NewType, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, NewType, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -26,7 +26,7 @@ from lancedb.pydantic import (
     pydantic_to_schema,
 )
 from packaging.version import Version
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt, constr
 from pydantic import Field
 from pydantic.alias_generators import to_camel
 from typing_extensions import TypeAliasType
@@ -2164,6 +2164,74 @@ def test_literal_of_str_enum_with_none_round_trip(mem_db):
         TestModel(color=None, vector=[3.0, 4.0]),
     ]
     tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_constrained_types_inside_optional_and_list():
+    class Nested(LanceModel):
+        score: Optional[PositiveInt] = None
+
+    class TestModel(LanceModel):
+        age: PositiveInt
+        opt_age: Optional[PositiveInt] = None
+        scores: List[PositiveInt]
+        code: Optional[constr(max_length=8)] = None
+        bounded: Optional[Annotated[float, Field(ge=0)]] = None
+        nested: Nested
+        optional_items: List[Annotated[Optional[int], Field(ge=0)]]
+        wrapped_optional: Optional[Annotated[Optional[int], Field(ge=0)]] = None
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("age").type == pa.int64()
+    assert schema.field("opt_age").type == pa.int64()
+    assert schema.field("opt_age").nullable
+    assert schema.field("scores").type == pa.list_(pa.int64())
+    assert schema.field("code").type == pa.utf8()
+    assert schema.field("code").nullable
+    assert schema.field("bounded").type == pa.float64()
+    assert schema.field("bounded").nullable
+    nested = schema.field("nested").type
+    assert nested.field("score").type == pa.int64()
+    assert nested.field("score").nullable
+    assert schema.field("optional_items").type == pa.list_(
+        pa.field("item", pa.int64(), True)
+    )
+    assert schema.field("wrapped_optional").type == pa.int64()
+    assert schema.field("wrapped_optional").nullable
+
+
+def test_constrained_types_inside_optional_and_list_round_trip(mem_db):
+    class Nested(LanceModel):
+        score: Optional[PositiveInt] = None
+
+    class TestModel(LanceModel):
+        age: PositiveInt
+        opt_age: Optional[PositiveInt] = None
+        scores: List[PositiveInt]
+        code: Optional[constr(max_length=8)] = None
+        nested: Nested
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            age=3,
+            opt_age=4,
+            scores=[1, 2],
+            code="abcd",
+            nested=Nested(score=5),
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            age=1,
+            scores=[9],
+            nested=Nested(),
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("constrained", schema=TestModel)
     tbl.add(rows)
 
     assert tbl.search().to_pydantic(TestModel) == rows
