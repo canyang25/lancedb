@@ -37,6 +37,12 @@ pub(super) fn compaction_sql_options(
             });
         }
     }
+    if options.materialize_deletions.is_some() || options.materialize_deletions_threshold.is_some()
+    {
+        return Err(Error::NotSupported {
+            message: "materialize_deletions and materialize_deletions_threshold are supported only on local tables".into(),
+        });
+    }
     let mut result = Vec::new();
     for (name, value) in [
         (
@@ -248,6 +254,21 @@ mod tests {
         assert!(matches!(
             CompactionOverrides::try_from(CompactionOptions {
                 max_source_bytes: Some(1024),
+                ..Default::default()
+            }),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            CompactionOverrides::try_from(CompactionOptions {
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            }),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            compaction_sql_options(&CompactionOverrides {
+                materialize_deletions: Some(true),
+                materialize_deletions_threshold: Some(0.0),
                 ..Default::default()
             }),
             Err(Error::NotSupported { .. })

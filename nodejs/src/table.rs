@@ -87,13 +87,15 @@ impl PrewarmDataOptions {
     }
 }
 
-/// Per-invocation file-compaction settings. All numbers must be safe integers.
+/// Per-invocation file-compaction settings. Row and byte counts must be safe integers.
 #[napi(object)]
 pub struct CompactionOptions {
     pub target_rows_per_fragment: Option<f64>,
     pub max_source_rows: Option<f64>,
     pub io_buffer_size: Option<f64>,
     pub batch_size: Option<f64>,
+    pub materialize_deletions: Option<bool>,
+    pub materialize_deletions_threshold: Option<f64>,
 }
 
 impl CompactionOptions {
@@ -140,6 +142,15 @@ impl CompactionOptions {
         options.io_buffer_size = integer(self.io_buffer_size, "ioBufferSize", u64::MAX, true)?;
         options.batch_size =
             integer(self.batch_size, "batchSize", u32::MAX as u64, false)?.map(|v| v as usize);
+        options.materialize_deletions = self.materialize_deletions;
+        if let Some(threshold) = self.materialize_deletions_threshold {
+            if !threshold.is_finite() || threshold < 0.0 {
+                return Err(napi::Error::from_reason(
+                    "materializeDeletionsThreshold must be a finite number greater than or equal to 0",
+                ));
+            }
+            options.materialize_deletions_threshold = Some(threshold as f32);
+        }
         Ok(options)
     }
 }

@@ -224,13 +224,18 @@ async fn validate_sq_index_remapping(
 /// Optional compaction tuning. Remote tables inherit omitted values from table
 /// policy, then deployment/built-in defaults. Explicit values, including a zero
 /// I/O budget, take precedence. Local tables use Lance defaults for omissions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompactionOverrides {
     pub target_rows_per_fragment: Option<usize>,
     pub max_source_rows: Option<usize>,
     /// Read-ahead budget in bytes; zero disables byte-based I/O backpressure.
     pub io_buffer_size: Option<u64>,
     pub batch_size: Option<usize>,
+    /// Rewrite fragments that contain deletions. Local tables only.
+    pub materialize_deletions: Option<bool>,
+    /// Fraction of deleted rows that makes a fragment eligible for rewrite.
+    /// Local tables only. Lance's default is `0.1`.
+    pub materialize_deletions_threshold: Option<f32>,
 }
 
 impl CompactionOverrides {
@@ -242,6 +247,12 @@ impl CompactionOverrides {
         options.max_source_rows = self.max_source_rows;
         options.io_buffer_size = self.io_buffer_size;
         options.batch_size = self.batch_size;
+        if let Some(materialize_deletions) = self.materialize_deletions {
+            options.materialize_deletions = materialize_deletions;
+        }
+        if let Some(threshold) = self.materialize_deletions_threshold {
+            options.materialize_deletions_threshold = threshold;
+        }
         options
     }
 }
@@ -264,6 +275,8 @@ impl TryFrom<CompactionOptions> for CompactionOverrides {
             max_source_rows: options.max_source_rows,
             io_buffer_size: options.io_buffer_size,
             batch_size: options.batch_size,
+            materialize_deletions: None,
+            materialize_deletions_threshold: None,
         })
     }
 }
@@ -607,7 +620,9 @@ mod tests {
         },
     };
     use crate::query::{ExecutableQuery, QueryBase};
-    use crate::table::{CompactionOptions, OptimizeAction, OptimizeOptions, OptimizeStats};
+    use crate::table::{
+        CompactionOptions, CompactionOverrides, OptimizeAction, OptimizeOptions, OptimizeStats,
+    };
     use futures::TryStreamExt;
 
     /// Regression test for https://github.com/lancedb/lancedb/issues/2866.
@@ -1869,6 +1884,23 @@ mod tests {
             err_msg.contains("cannot be modified when a specific version is checked out"),
             "Expected error message about checked out table, got: {}",
             err_msg
+        );
+    }
+
+    #[test]
+    fn compaction_overrides_apply_local_deletion_settings() {
+        let defaults = CompactionOptions::default();
+        let options = CompactionOverrides {
+            materialize_deletions: Some(true),
+            materialize_deletions_threshold: Some(0.0),
+            ..Default::default()
+        }
+        .into_options();
+        assert!(options.materialize_deletions);
+        assert_eq!(options.materialize_deletions_threshold, 0.0);
+        assert_eq!(
+            options.target_rows_per_fragment,
+            defaults.target_rows_per_fragment
         );
     }
 }
