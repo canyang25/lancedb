@@ -338,6 +338,9 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     A table created from a LanceModel stores each field under its name. Use a
     flat validation alias for a stored value when no supplied alias resolves.
     """
+    from .pydantic import restore_stored_row
+
+    rows = [restore_stored_row(model, row) for row in rows]
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
