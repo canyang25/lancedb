@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import sys
 import types
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     List,
     Literal,
@@ -326,6 +330,14 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.time64("us")
     elif py_type is timedelta:
         return pa.duration("us")
+    elif py_type is Decimal:
+        return _decimal_arrow_type(field)
+    elif py_type is uuid.UUID:
+        # pyarrow cannot convert a UUID nested in a list, struct, or map to the
+        # Arrow uuid extension type, so the canonical string keeps those fields
+        # writable. ``restore_stored_row`` turns the string back into a UUID
+        # before model validation.
+        return pa.utf8()
     elif get_origin(py_type) is Literal:
         # Store a Literal as the type of its values, e.g. Literal["a", "b"] as utf8.
         # A None value makes the field nullable and has no type of its own.
@@ -419,6 +431,17 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             return False
 
     tp = _resolve_named_type(tp)
+    if get_origin(tp) is Annotated and _annotation_contains_decimal(tp):
+        # Unwrap Annotated only for Decimal. A general unwrap would accept
+        # nested annotations, such as a Literal of plain Enum members, whose
+        # rows can be written and then fail model readback.
+        args = get_args(tp)
+        field = _field_with_metadata(field, args[1:])
+        inner = args[0]
+        unwrapped = _unwrap_optional_annotation(inner)
+        return _pydantic_type_to_arrow_type(
+            inner if unwrapped is None else unwrapped, field
+        )
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.RootModel):
             return _pydantic_to_arrow_type(tp.model_fields["root"])
@@ -501,6 +524,82 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
             )
         )
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
+
+
+def _field_with_metadata(field: FieldInfo, extra: tuple[Any, ...]) -> FieldInfo:
+    """Copy ``field`` and append metadata carried by a nested ``Annotated``.
+
+    Pydantic stores ``Field(max_digits=..., decimal_places=...)`` as a
+    ``FieldInfo`` inside ``Annotated``. The decimal constraints live on that
+    object's metadata, not on the ``FieldInfo`` itself.
+    """
+    copied = copy.copy(field)
+    flattened = []
+    for item in extra:
+        nested = getattr(item, "metadata", None)
+        if nested is not None and not hasattr(item, "max_digits"):
+            flattened.extend(nested)
+        else:
+            flattened.append(item)
+    copied.metadata = [*field.metadata, *flattened]
+    return copied
+
+
+def _annotation_contains_decimal(tp: Any) -> bool:
+    """Whether ``tp`` is ``Decimal``, including Optional and Annotated wrappers."""
+    tp = _resolve_named_type(tp)
+    if tp is Decimal:
+        return True
+    if get_origin(tp) is Annotated:
+        return _annotation_contains_decimal(get_args(tp)[0])
+    unwrapped = _unwrap_optional_annotation(tp)
+    if unwrapped is not None:
+        return _annotation_contains_decimal(unwrapped)
+    return False
+
+
+def _decimal_arrow_type(field: FieldInfo) -> pa.DataType:
+    """Map a Decimal field to ``decimal128`` or ``decimal256``.
+
+    Arrow decimals need a precision and a scale. Pydantic stores those as
+    ``max_digits`` and ``decimal_places`` on the field or on a nested
+    ``Annotated`` wrapper.
+    """
+    max_digits = None
+    decimal_places = None
+    for item in field.metadata:
+        digits = getattr(item, "max_digits", None)
+        places = getattr(item, "decimal_places", None)
+        if digits is not None:
+            max_digits = digits
+        if places is not None:
+            decimal_places = places
+    if max_digits is None or decimal_places is None:
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: Decimal fields need both "
+            "max_digits and decimal_places, for example "
+            "Annotated[Decimal, Field(max_digits=10, decimal_places=2)]. "
+            "On Pydantic before 2.8, write an optional Decimal as "
+            "Optional[Annotated[Decimal, Field(max_digits=..., decimal_places=...)]]."
+        )
+    if not isinstance(max_digits, int) or not isinstance(decimal_places, int):
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: Decimal max_digits and "
+            "decimal_places must be integers."
+        )
+    if max_digits < 1 or decimal_places < 0 or decimal_places > max_digits:
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: Decimal max_digits must be "
+            "at least 1, and decimal_places must be between 0 and max_digits."
+        )
+    if max_digits > 76:
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: Decimal fields support at "
+            "most 76 digits."
+        )
+    if max_digits <= 38:
+        return pa.decimal128(max_digits, decimal_places)
+    return pa.decimal256(max_digits, decimal_places)
 
 
 def _contains_model(tp: Any) -> bool:
@@ -851,6 +950,8 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
         value = value.value
+    if isinstance(value, uuid.UUID):
+        return str(value)
     if isinstance(value, time):
         if value.tzinfo is not None:
             raise ValueError(
@@ -881,3 +982,105 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             return value
         return tuple(_model_value_to_arrow_compatible(v) for v in value)
     return value
+
+
+def restore_stored_row(model: type[pydantic.BaseModel], row: Any) -> Any:
+    """Restore UUID values that were stored as strings before model validation.
+
+    Ordinary UUID fields accept the stored string. Strict models, UUID
+    literals, UUID-valued enums, and aliases of those types do not, so the
+    string is converted back to a ``UUID`` first.
+    """
+    if not isinstance(row, Mapping) or not hasattr(model, "model_fields"):
+        return row
+    restored = dict(row)
+    for name, field in model.model_fields.items():
+        for key in _stored_field_keys(name, field):
+            if key in restored:
+                restored[key] = _restore_stored_value(field.annotation, restored[key])
+    return restored
+
+
+def _stored_field_keys(name: str, field: FieldInfo) -> list[str]:
+    keys = [name]
+    for alias in (field.validation_alias, field.alias):
+        if isinstance(alias, str) and alias not in keys:
+            keys.append(alias)
+        elif isinstance(alias, pydantic.AliasChoices):
+            for choice in alias.choices:
+                if isinstance(choice, str) and choice not in keys:
+                    keys.append(choice)
+    return keys
+
+
+def _restore_stored_value(annotation: Any, value: Any) -> Any:
+    if value is None:
+        return None
+    annotation = _resolve_named_type(annotation)
+    while get_origin(annotation) is Annotated:
+        annotation = _resolve_named_type(get_args(annotation)[0])
+    unwrapped = _unwrap_optional_annotation(annotation)
+    if unwrapped is not None:
+        return _restore_stored_value(unwrapped, value)
+    if annotation is uuid.UUID:
+        return _uuid_from_stored(value)
+    if get_origin(annotation) is Literal:
+        return _restore_uuid_literal(annotation, value)
+    if inspect.isclass(annotation) and issubclass(annotation, Enum):
+        if _enum_stores_uuid(annotation):
+            return _uuid_from_stored(value)
+        return value
+    if inspect.isclass(annotation):
+        try:
+            is_model = issubclass(annotation, pydantic.BaseModel)
+        except TypeError:
+            is_model = False
+        if is_model and isinstance(value, Mapping):
+            return restore_stored_row(annotation, value)
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin in (list, tuple, set, frozenset, Sequence) and args:
+        restored_items = [_restore_stored_value(args[0], item) for item in value]
+        if origin is tuple:
+            return tuple(restored_items)
+        if origin in (set, frozenset):
+            return origin(restored_items)
+        return restored_items
+    if (annotation is dict or origin in (dict, Mapping)) and isinstance(value, Mapping):
+        if len(args) != 2:
+            return value
+        key_type, value_type = args
+        return {
+            _restore_stored_value(key_type, key): _restore_stored_value(
+                value_type, item
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def _uuid_from_stored(value: Any) -> Any:
+    if isinstance(value, uuid.UUID) or not isinstance(value, str):
+        return value
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return value
+
+
+def _restore_uuid_literal(annotation: Any, value: Any) -> Any:
+    for literal in get_args(annotation):
+        if isinstance(literal, uuid.UUID) and _uuid_from_stored(value) == literal:
+            return literal
+        if (
+            isinstance(literal, Enum)
+            and isinstance(literal.value, uuid.UUID)
+            and _uuid_from_stored(value) == literal.value
+        ):
+            return literal
+    return value
+
+
+def _enum_stores_uuid(enum_type: type[Enum]) -> bool:
+    values = [member.value for member in enum_type]
+    return bool(values) and all(isinstance(value, uuid.UUID) for value in values)

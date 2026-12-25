@@ -4,9 +4,11 @@
 import json
 import sys
 import warnings
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
-from typing import Dict, List, Literal, NewType, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, NewType, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -2815,3 +2817,194 @@ async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+DecimalPrice = Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+DecimalTax = Annotated[Decimal, Field(max_digits=50, decimal_places=4)]
+
+
+def test_decimal_and_uuid_schema():
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: DecimalPrice
+        tax: Optional[DecimalTax] = None
+        ids: List[uuid.UUID]
+        nested: Nested
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("id").type == pa.utf8()
+    assert schema.field("price").type == pa.decimal128(10, 2)
+    assert schema.field("tax").type == pa.decimal256(50, 4)
+    assert schema.field("tax").nullable
+    assert schema.field("ids").type == pa.list_(pa.utf8())
+    assert schema.field("nested").type == pa.struct([pa.field("ref", pa.utf8(), False)])
+
+
+def test_optional_decimal_annotation():
+    class TestModel(LanceModel):
+        price: Optional[DecimalPrice] = None
+
+    field = pydantic_to_schema(TestModel).field("price")
+    assert field.type == pa.decimal128(10, 2)
+    assert field.nullable
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.8"),
+    reason="Pydantic before 2.8 rejects this optional Decimal annotation",
+)
+def test_decimal_constraints_outside_optional():
+    class TestModel(LanceModel):
+        price: Annotated[Optional[Decimal], Field(max_digits=10, decimal_places=2)] = (
+            None
+        )
+
+    field = pydantic_to_schema(TestModel).field("price")
+    assert field.type == pa.decimal128(10, 2)
+    assert field.nullable
+
+
+@pytest.mark.parametrize(
+    "annotation, message",
+    [
+        (Decimal, "max_digits and decimal_places"),
+        (Optional[Decimal], "max_digits and decimal_places"),
+        (Annotated[Decimal, Field(max_digits=10)], "max_digits and decimal_places"),
+        (
+            Annotated[Decimal, Field(max_digits=80, decimal_places=2)],
+            "at most 76 digits",
+        ),
+    ],
+)
+def test_decimal_without_usable_constraints_raises(annotation, message):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match=message):
+        pydantic_to_schema(TestModel)
+
+
+def test_nested_annotated_non_decimal_stays_unsupported():
+    class Priority(Enum):
+        HIGH = 3
+
+    class TestModel(LanceModel):
+        items: List[Annotated[Literal[Priority.HIGH], Field(description="priority")]]
+
+    with pytest.raises(TypeError, match="unsupported type"):
+        pydantic_to_schema(TestModel)
+
+
+def test_nested_annotated_decimals():
+    class TestModel(LanceModel):
+        prices: List[DecimalPrice]
+        by_name: Dict[str, DecimalPrice]
+        maybe: List[Optional[DecimalPrice]]
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("prices").type == pa.list_(pa.decimal128(10, 2))
+    assert schema.field("by_name").type == pa.map_(pa.utf8(), pa.decimal128(10, 2))
+    assert schema.field("maybe").type == pa.list_(
+        pa.field("item", pa.decimal128(10, 2), True)
+    )
+
+
+class UuidRef(Enum):
+    A = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+
+
+def test_decimal_and_uuid_round_trip(mem_db):
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: DecimalPrice
+        tax: Optional[DecimalTax] = None
+        ids: List[uuid.UUID]
+        nested: Nested
+        by_name: Dict[str, uuid.UUID]
+        choice: Literal[uuid.UUID("550e8400-e29b-41d4-a716-446655440000")]
+        kind: UuidRef
+        vector: Vector(2)
+
+    first = uuid.uuid4()
+    second = uuid.uuid4()
+    rows = [
+        TestModel(
+            id=first,
+            price=Decimal("12.34"),
+            tax=Decimal("1.2345"),
+            ids=[first, second],
+            nested=Nested(ref=second),
+            by_name={"a": first},
+            choice=UuidRef.A.value,
+            kind=UuidRef.A,
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            id=second,
+            price=Decimal("0.05"),
+            ids=[],
+            nested=Nested(ref=first),
+            by_name={},
+            choice=UuidRef.A.value,
+            kind=UuidRef.A,
+            vector=[3.0, 4.0],
+        ),
+    ]
+    table = mem_db.create_table("decimal_uuid", schema=TestModel)
+    table.add(rows)
+
+    stored = table.search().where(f"id = '{second}'").to_arrow()
+    assert stored.column("id").to_pylist() == [str(second)]
+    assert table.search().to_pydantic(TestModel) == rows
+    assert table.search().where(f"id = '{second}'").to_pydantic(TestModel) == [rows[1]]
+
+
+def test_strict_and_aliased_uuid_round_trip(mem_db):
+    Ref = NewType("Ref", uuid.UUID)
+    AliasRef = TypeAliasType("AliasRef", uuid.UUID)
+
+    class Nested(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+        alias_ref: Ref
+        named_ref: AliasRef
+        refs: Optional[List[uuid.UUID]] = Field(None, strict=False)
+        nested: List[Nested]
+        relaxed: uuid.UUID = Field(strict=False)
+
+    identifier = uuid.uuid4()
+    rows = [
+        TestModel(
+            ref=identifier,
+            alias_ref=identifier,
+            named_ref=identifier,
+            refs=[identifier],
+            nested=[Nested(ref=identifier)],
+            relaxed=identifier,
+        )
+    ]
+    table = mem_db.create_table("strict_uuid", schema=TestModel)
+    table.add(rows)
+    assert table.search().to_pydantic(TestModel) == rows
+
+
+@pytest.mark.asyncio
+async def test_decimal_and_uuid_async_round_trip(mem_db_async):
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: DecimalPrice
+
+    row = TestModel(id=uuid.uuid4(), price=Decimal("3.50"))
+    table = await mem_db_async.create_table("decimal_uuid_async", schema=TestModel)
+    await table.add([row])
+    assert await table.query().to_pydantic(TestModel) == [row]
