@@ -2182,6 +2182,8 @@ def test_constrained_types_inside_optional_and_list():
         nested: Nested
         optional_items: List[Annotated[Optional[int], Field(ge=0)]]
         wrapped_optional: Optional[Annotated[Optional[int], Field(ge=0)]] = None
+        counts: Dict[str, PositiveInt]
+        opt_scores: Optional[List[PositiveInt]] = None
 
     schema = pydantic_to_schema(TestModel)
 
@@ -2201,6 +2203,9 @@ def test_constrained_types_inside_optional_and_list():
     )
     assert schema.field("wrapped_optional").type == pa.int64()
     assert schema.field("wrapped_optional").nullable
+    assert schema.field("counts").type == pa.map_(pa.string(), pa.int64())
+    assert schema.field("opt_scores").type == pa.list_(pa.int64())
+    assert schema.field("opt_scores").nullable
 
 
 def test_constrained_types_inside_optional_and_list_round_trip(mem_db):
@@ -2213,6 +2218,7 @@ def test_constrained_types_inside_optional_and_list_round_trip(mem_db):
         scores: List[PositiveInt]
         code: Optional[constr(max_length=8)] = None
         nested: Nested
+        counts: Dict[str, PositiveInt]
         vector: Vector(2)
 
     rows = [
@@ -2222,12 +2228,14 @@ def test_constrained_types_inside_optional_and_list_round_trip(mem_db):
             scores=[1, 2],
             code="abcd",
             nested=Nested(score=5),
+            counts={"a": 1},
             vector=[1.0, 2.0],
         ),
         TestModel(
             age=1,
             scores=[9],
             nested=Nested(),
+            counts={},
             vector=[3.0, 4.0],
         ),
     ]
