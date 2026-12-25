@@ -140,9 +140,22 @@ table
   `table.create_fts_index(..., replace=True)`. Run pruning again after the
   rebuild so that versions referencing the superseded index files can expire.
 
-TypeScript's Embedded `optimize()` does not expose
-`materialize_deletions_threshold`. If the available maintenance settings
-cannot rewrite affected fragments, see [Copy live data to an independent table](#permanent-erasure-independent-copy).
+On a local TypeScript table, pass the same settings through `optimize()`:
+
+```typescript
+await table.optimize({
+  compactionOptions: {
+    materializeDeletions: true,
+    materializeDeletionsThreshold: 0,
+  },
+  cleanupOlderThan: new Date(0),
+  deleteUnverified: false,
+});
+```
+
+These two settings are local-only. `deferIndexRemap` is still unavailable from
+TypeScript. If the available maintenance settings cannot rewrite affected
+fragments, see [Copy live data to an independent table](#permanent-erasure-independent-copy).
 
 ### LanceDB Enterprise {#permanent-erasure-enterprise}
 

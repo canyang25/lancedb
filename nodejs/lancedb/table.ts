@@ -361,7 +361,7 @@ export interface PrewarmDataOptions {
 }
 
 /**
- * Per-invocation compaction settings. Values must be safe integers.
+ * Per-invocation compaction settings. Row and byte counts must be safe integers.
  * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
  */
 export interface CompactionOptions {
@@ -373,6 +373,17 @@ export interface CompactionOptions {
   ioBufferSize?: number;
   /** Positive scanner batch size in rows. */
   batchSize?: number;
+  /**
+   * Rewrite fragments that contain deleted rows. Local tables only.
+   * Lance enables this by default.
+   */
+  materializeDeletions?: boolean;
+  /**
+   * Fraction of deleted rows that makes a fragment eligible for rewrite.
+   * Local tables only. Lance's default is `0.1`. Set `0` to rewrite every
+   * fragment that still contains a deleted row.
+   */
+  materializeDeletionsThreshold?: number;
 }
 
 export interface OptimizeOptions {
@@ -3976,6 +3987,8 @@ function validateCompactionOptions(options?: CompactionOptions): void {
     "maxSourceRows",
     "ioBufferSize",
     "batchSize",
+    "materializeDeletions",
+    "materializeDeletionsThreshold",
   ]);
   for (const key of Object.keys(options ?? {})) {
     if (!supported.has(key)) {

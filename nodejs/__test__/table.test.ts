@@ -8549,6 +8549,8 @@ it("forwards per-job compaction options to the native binding", async () => {
     maxSourceRows: 25,
     ioBufferSize: 0,
     batchSize: 8,
+    materializeDeletions: true,
+    materializeDeletionsThreshold: 0,
   };
   await table.optimize({ compactionOptions });
   expect(optimize).toHaveBeenCalledWith(
@@ -8569,6 +8571,46 @@ it("rejects unsupported JavaScript compaction options before native submission",
     }),
   ).rejects.toThrow("Unsupported compaction option: maxSourceBytes");
   expect(optimize).not.toHaveBeenCalled();
+  await expect(
+    table.optimize({
+      compactionOptions: {
+        deferIndexRemap: true,
+      } as unknown as CompactionOptions,
+    }),
+  ).rejects.toThrow("Unsupported compaction option: deferIndexRemap");
+});
+
+it("rewrites a lightly deleted fragment when the deletion threshold is zero", async () => {
+  const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  try {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "erase",
+      Array.from({ length: 100 }, (_, id) => ({
+        id,
+        text: `person-${id}-address`,
+      })),
+    );
+    await table.delete("id = 50");
+    const skipped = await table.optimize({
+      cleanupOlderThan: new Date(0),
+      deleteUnverified: true,
+    });
+    expect(skipped.compaction.fragmentsRemoved).toBe(0);
+
+    const rewritten = await table.optimize({
+      cleanupOlderThan: new Date(0),
+      deleteUnverified: true,
+      compactionOptions: {
+        materializeDeletions: true,
+        materializeDeletionsThreshold: 0,
+      },
+    });
+    expect(rewritten.compaction.fragmentsRemoved).toBeGreaterThan(0);
+    expect(await table.countRows()).toBe(99);
+  } finally {
+    tmpDir.removeCallback();
+  }
 });
 
 describe("per-job compaction options", () => {
@@ -8625,6 +8667,17 @@ describe("per-job compaction options", () => {
     );
     expect(await table.countRows()).toBe(80);
   });
+  it.each([-0.1, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects invalid deletion threshold %p",
+    async (materializeDeletionsThreshold) => {
+      await expect(
+        table.optimize({
+          compactionOptions: { materializeDeletionsThreshold },
+        }),
+      ).rejects.toThrow("materializeDeletionsThreshold");
+      expect(await table.countRows()).toBe(80);
+    },
+  );
 });
 
 describe.each(arrowVersions)(

@@ -6,7 +6,7 @@
 
 # Interface: CompactionOptions
 
-Per-invocation compaction settings. Values must be safe integers.
+Per-invocation compaction settings. Row and byte counts must be safe integers.
 The TypeScript SDK does not expose Lance's `defer_index_remap` option.
 
 ## Properties
@@ -28,6 +28,29 @@ optional ioBufferSize: number;
 ```
 
 Scanner I/O read-ahead budget in bytes; zero disables byte-based I/O backpressure.
+
+***
+
+### materializeDeletions?
+
+```ts
+optional materializeDeletions: boolean;
+```
+
+Rewrite fragments that contain deleted rows. Local tables only.
+Lance enables this by default.
+
+***
+
+### materializeDeletionsThreshold?
+
+```ts
+optional materializeDeletionsThreshold: number;
+```
+
+Fraction of deleted rows that makes a fragment eligible for rewrite.
+Local tables only. Lance's default is `0.1`. Set `0` to rewrite every
+fragment that still contains a deleted row.
 
 ***
 

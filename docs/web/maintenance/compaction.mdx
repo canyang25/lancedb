@@ -262,10 +262,14 @@ result for committed statistics.
 | `max_source_rows` | `maxSourceRows` | Positive live-source-row budget across whole planned tasks. Selection stops before a task would exceed the remaining budget. If the first useful task exceeds the budget, worker planning fails with the required live rows and source fragment count. |
 | `io_buffer_size` | `ioBufferSize` | Nonnegative I/O read-ahead budget in bytes. Zero disables byte-based I/O backpressure; a positive value limits read-ahead. It is not a total-memory limit. |
 | `batch_size` | `batchSize` | Positive scanner input-batch size in rows. |
+| `materialize_deletions` | `materializeDeletions` | Rewrite fragments that contain deleted rows. Local tables only. |
+| `materialize_deletions_threshold` | `materializeDeletionsThreshold` | Fraction of deleted rows that makes a fragment eligible for rewrite. Local tables only. Lance's default is `0.1`. |
 
-These settings do not impose a runtime limit. Values must be integers in the
-interface's supported range. Python and TypeScript fragment targets and batch
-sizes are limited to `u32::MAX`; TypeScript additionally requires safe integers.
+These settings do not impose a runtime limit. Row and byte counts must be
+integers in the interface's supported range. Python and TypeScript fragment
+targets and batch sizes are limited to `u32::MAX`; TypeScript additionally
+requires safe integers. `materializeDeletionsThreshold` is a finite number
+greater than or equal to `0`.
 
 ### Set table defaults {#table-compaction-defaults}
 
@@ -467,8 +471,10 @@ separately when needed; Python's `optimize()` includes those steps.
 
 TypeScript's `optimize()` exposes the fragment row target through
 `compactionOptions.targetRowsPerFragment` and the scanner batch size through
-`compactionOptions.batchSize`. Compaction thread count is not exposed. The tuning
-examples above use Python and Rust tables in LanceDB Embedded.
+`compactionOptions.batchSize`. Local tables also accept
+`materializeDeletions` and `materializeDeletionsThreshold`. Compaction thread
+count is not exposed. The tuning examples above use Python and Rust tables in
+LanceDB Embedded.
 
 Planning remains row based. The row target bounds later passes after existing
 oversized fragments have been rewritten; the first pass rewrites those
