@@ -466,6 +466,111 @@ it("serializes an Arrow Table created in another JavaScript realm", async () => 
   expect(actual.getChild("text")?.toJSON()).toEqual(["foo", "bar", "baz"]);
 });
 
+it.each(arrowVersions)(
+  "rejects ordered dictionary columns whose batches use different dictionaries",
+  async (arrow) => {
+    const type = new arrow.Dictionary(
+      new arrow.Utf8(),
+      new arrow.Int32(),
+      7,
+      true,
+    );
+    const schema = new arrow.Schema([new arrow.Field("grade", type, true)]);
+    const batch = (values: string[]) => {
+      const dictionary = arrow.vectorFromArray(values, new arrow.Utf8());
+      const data = arrow.makeData({
+        type,
+        length: values.length,
+        nullCount: 0,
+        data: Int32Array.from(values.map((_, i) => i)),
+        dictionary,
+      });
+      return new arrow.RecordBatch(
+        schema,
+        arrow.makeData({
+          type: new arrow.Struct(schema.fields),
+          length: values.length,
+          nullCount: 0,
+          children: [data],
+        }),
+      );
+    };
+    const table = new arrow.Table(schema, [batch(["a", "b"]), batch(["c"])]);
+
+    await expect(
+      fromTableToBuffer(table as Parameters<typeof fromTableToBuffer>[0]),
+    ).rejects.toThrow(/Ordered dictionary column grade/);
+
+    const sharedDictionary = arrow.vectorFromArray(
+      ["a", "b"],
+      new arrow.Utf8(),
+    );
+    const sharedBatch = (indices: number[]) => {
+      const data = arrow.makeData({
+        type,
+        length: indices.length,
+        nullCount: 0,
+        data: Int32Array.from(indices),
+        dictionary: sharedDictionary,
+      });
+      return new arrow.RecordBatch(
+        schema,
+        arrow.makeData({
+          type: new arrow.Struct(schema.fields),
+          length: indices.length,
+          nullCount: 0,
+          children: [data],
+        }),
+      );
+    };
+    const shared = new arrow.Table(schema, [
+      sharedBatch([0, 1]),
+      sharedBatch([1]),
+    ]);
+    await expect(
+      fromTableToBuffer(shared as Parameters<typeof fromTableToBuffer>[0]),
+    ).resolves.toBeDefined();
+
+    const nestedType = new arrow.Struct([new arrow.Field("grade", type, true)]);
+    const nestedSchema = new arrow.Schema([
+      new arrow.Field("info", nestedType, true),
+    ]);
+    const nestedBatch = (values: string[]) => {
+      const dictionary = arrow.vectorFromArray(values, new arrow.Utf8());
+      const dictData = arrow.makeData({
+        type,
+        length: values.length,
+        nullCount: 0,
+        data: Int32Array.from(values.map((_, i) => i)),
+        dictionary,
+      });
+      return new arrow.RecordBatch(
+        nestedSchema,
+        arrow.makeData({
+          type: new arrow.Struct(nestedSchema.fields),
+          length: values.length,
+          nullCount: 0,
+          children: [
+            arrow.makeData({
+              type: nestedType,
+              length: values.length,
+              nullCount: 0,
+              children: [dictData],
+            }),
+          ],
+        }),
+      );
+    };
+    const nestedTable = new arrow.Table(nestedSchema, [
+      nestedBatch(["a", "b"]),
+      nestedBatch(["c"]),
+    ]);
+    await expect(
+      fromTableToBuffer(nestedTable as Parameters<typeof fromTableToBuffer>[0]),
+    ).rejects.toThrow(/Ordered dictionary column info\.grade/);
+  },
+);
+
 it("preserves field metadata from a provided schema", async function () {
   const jsonMetadata = new Map([["ARROW:extension:name", "lance.json"]]);
   const schema = new CurrentSchema([

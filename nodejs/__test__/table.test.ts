@@ -10885,3 +10885,51 @@ it("addBases registers a storage prefix supplied as a URI", async () => {
     directory.removeCallback();
   }
 });
+
+it("rejects ordered dictionary batches with different dictionaries", async () => {
+  const type = new latestArrow.Dictionary(
+    new latestArrow.Utf8(),
+    new latestArrow.Int32(),
+    7,
+    true,
+  );
+  const schema = new latestArrow.Schema([
+    new latestArrow.Field("grade", type, true),
+  ]);
+  const batch = (values: string[]) => {
+    const dictionary = latestArrow.vectorFromArray(
+      values,
+      new latestArrow.Utf8(),
+    );
+    const data = latestArrow.makeData({
+      type,
+      length: values.length,
+      nullCount: 0,
+      data: Int32Array.from(values.map((_, i) => i)),
+      dictionary,
+    });
+    return new latestArrow.RecordBatch(
+      schema,
+      latestArrow.makeData({
+        type: new latestArrow.Struct(schema.fields),
+        length: values.length,
+        nullCount: 0,
+        children: [data],
+      }),
+    );
+  };
+  const table = new latestArrow.Table(schema, [
+    batch(["a", "b"]),
+    batch(["c"]),
+  ]);
+  const directory = tmp.dirSync({ unsafeCleanup: true });
+  try {
+    const db = await connect(directory.name);
+    await expect(db.createTable("ordered_dict", table)).rejects.toThrow(
+      /Ordered dictionary column grade/,
+    );
+    db.close();
+  } finally {
+    directory.removeCallback();
+  }
+});
