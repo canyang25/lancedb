@@ -6978,6 +6978,168 @@ def test_update_typed_map_arrow_scalar(mem_db: DBConnection, map_type, entries):
     assert actual.to_pylist() == [entries, entries]
 
 
+def test_update_dict_values_on_map_columns(mem_db: DBConnection):
+    from typing import Dict
+
+    from lancedb.pydantic import LanceModel
+
+    class Item(LanceModel):
+        id: int
+        attrs: Dict[str, int]
+
+    table = mem_db.create_table("items", schema=Item)
+    table.add([Item(id=1, attrs={"a": 1})])
+    table.update(where="id = 1", values={"attrs": {"b": 2, "c": 3}})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": [("b", 2), ("c", 3)]}]
+
+    table.update(where="id = 1", values={"attrs": {}})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": []}]
+
+
+def test_update_dict_values_nested_in_map_fields(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "info",
+                pa.struct([pa.field("labels", pa.map_(pa.string(), pa.int64()))]),
+            ),
+            pa.field("rows", pa.list_(pa.map_(pa.string(), pa.int64()))),
+        ]
+    )
+    table = mem_db.create_table(
+        "nested_maps",
+        pa.table(
+            {
+                "id": [1],
+                "info": [{"labels": [("a", 1)]}],
+                "rows": [[[("a", 1)]]],
+            },
+            schema=schema,
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={"info": {"labels": {"b": 2}}, "rows": [{"c": 3}]},
+    )
+    row = table.to_arrow().to_pylist()[0]
+    assert row["info"] == {"labels": [("b", 2)]}
+    assert row["rows"] == [[("c", 3)]]
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["info.labels", "`info`.`labels`", "info.nested.tags", "`info`.`nested`.`tags`"],
+)
+def test_update_dict_values_on_nested_map_paths(mem_db: DBConnection, target):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "info",
+                pa.struct(
+                    [
+                        pa.field("labels", pa.map_(pa.string(), pa.int64())),
+                        pa.field(
+                            "nested",
+                            pa.struct(
+                                [pa.field("tags", pa.map_(pa.string(), pa.string()))]
+                            ),
+                        ),
+                    ]
+                ),
+            ),
+        ]
+    )
+    table = mem_db.create_table(
+        "nested_map_paths",
+        pa.table(
+            {
+                "id": [1],
+                "info": [
+                    {
+                        "labels": [("a", 1)],
+                        "nested": {"tags": [("k", "old")]},
+                    }
+                ],
+            },
+            schema=schema,
+        ),
+    )
+    value = {"b": 2} if "labels" in target else {"k": "new"}
+    table.update(where="id = 1", values={target: value})
+    row = table.to_arrow().to_pylist()[0]
+    if "labels" in target:
+        assert row["info"]["labels"] == [("b", 2)]
+        assert row["info"]["nested"]["tags"] == [("k", "old")]
+    else:
+        assert row["info"]["labels"] == [("a", 1)]
+        assert row["info"]["nested"]["tags"] == [("k", "new")]
+
+
+def test_update_keeps_nanoseconds_beside_a_map(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    info = pa.struct(
+        [
+            ("labels", pa.map_(pa.string(), pa.string())),
+            ("elapsed", pa.duration("ns")),
+        ]
+    )
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("info", info)])
+    table = mem_db.create_table(
+        "map_duration",
+        pa.table(
+            {"id": [1], "info": [{"labels": [("a", "x")], "elapsed": 1234}]},
+            schema=schema,
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={
+            "info": {
+                "labels": {"b": "y"},
+                "elapsed": pd.Timedelta(1234, unit="ns"),
+            }
+        },
+    )
+    row = table.to_arrow().to_pylist()[0]
+    assert row["info"]["labels"] == [("b", "y")]
+    assert row["info"]["elapsed"] == pd.Timedelta(1234, unit="ns")
+
+
+def test_update_model_with_map_field(mem_db: DBConnection):
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from lancedb.pydantic import LanceModel
+
+    class Info(BaseModel):
+        labels: dict[str, str]
+
+    class Row(LanceModel):
+        id: int
+        info: Info
+
+    table = mem_db.create_table("model_map", schema=Row)
+    table.add([Row(id=1, info=Info(labels={"a": "x"}))])
+    table.update(where="id = 1", values={"info": Info(labels={"b": "y"})})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "info": {"labels": [("b", "y")]}}]
+
+    class AliasInfo(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        labels: dict[str, str] = Field(serialization_alias="Labels")
+
+    class AliasRow(LanceModel):
+        id: int
+        info: AliasInfo
+
+    alias_table = mem_db.create_table("alias_map", schema=AliasRow)
+    alias_table.add([AliasRow(id=1, info=AliasInfo(labels={"a": "x"}))])
+    alias_table.update(where="id = 1", values={"info": AliasInfo(labels={"b": "y"})})
+    assert alias_table.to_arrow().to_pylist() == [
+        {"id": 1, "info": {"labels": [("b", "y")]}}
+    ]
+
+
 @pytest.mark.parametrize("use_arrow_scalar", [False, True])
 @pytest.mark.parametrize(
     "decimal_type, value",
