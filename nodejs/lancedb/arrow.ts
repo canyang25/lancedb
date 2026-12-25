@@ -3653,8 +3653,79 @@ function patchAllNullBoolDataForIpc<T extends DataType>(
   ) as ArrowData<T>;
 }
 
+function dictionaryValuesEqual(
+  left: Vector | null | undefined,
+  right: Vector | null | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left == null || right == null || left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i++) {
+    if (left.get(i) !== right.get(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rejectReplacedOrderedDictionaries(table: ArrowTable): void {
+  if (table.batches.length < 2) {
+    return;
+  }
+
+  const seen = new Map<string, Vector | null | undefined>();
+
+  const visit = (
+    type: DataType,
+    data: ArrowData | undefined,
+    path: string,
+  ): void => {
+    if (data === undefined) {
+      return;
+    }
+    if (DataType.isDictionary(type)) {
+      if (type.isOrdered) {
+        if (!seen.has(path)) {
+          seen.set(path, data.dictionary);
+        } else if (!dictionaryValuesEqual(seen.get(path), data.dictionary)) {
+          throw new Error(
+            `Ordered dictionary column ${path} has a different dictionary in each record batch. ` +
+              "Arrow IPC cannot replace an ordered dictionary; use one shared dictionary or an unordered dictionary.",
+          );
+        }
+      }
+      visit(type.dictionary, data.dictionary?.data[0], path);
+      return;
+    }
+    if (
+      isList(type) ||
+      isLargeList(type) ||
+      isFixedSizeList(type) ||
+      DataType.isMap(type)
+    ) {
+      visit(type.children[0].type, data.children[0], `${path}.item`);
+      return;
+    }
+    if (DataType.isStruct(type)) {
+      type.children.forEach((field, index) => {
+        visit(field.type, data.children[index], `${path}.${field.name}`);
+      });
+    }
+  };
+
+  for (const batch of table.batches) {
+    table.schema.fields.forEach((field, index) => {
+      visit(field.type, batch.data.children[index], field.name);
+    });
+  }
+}
+
 /** @internal */
 export function prepareTableForIpc(table: ArrowTable): ArrowTable {
+  rejectReplacedOrderedDictionaries(table);
   if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
     return table;
   }

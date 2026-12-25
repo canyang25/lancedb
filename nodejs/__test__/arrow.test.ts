@@ -466,6 +466,43 @@ it("serializes an Arrow Table created in another JavaScript realm", async () => 
   expect(actual.getChild("text")?.toJSON()).toEqual(["foo", "bar", "baz"]);
 });
 
+it.each(arrowVersions)(
+  "rejects ordered dictionary columns whose batches use different dictionaries",
+  async (arrow) => {
+    const type = new arrow.Dictionary(
+      new arrow.Utf8(),
+      new arrow.Int32(),
+      7,
+      true,
+    );
+    const schema = new arrow.Schema([new arrow.Field("grade", type, true)]);
+    const batch = (values: string[]) => {
+      const dictionary = arrow.vectorFromArray(values, new arrow.Utf8());
+      const data = arrow.makeData({
+        type,
+        length: values.length,
+        nullCount: 0,
+        data: Int32Array.from(values.map((_, i) => i)),
+        dictionary,
+      });
+      return new arrow.RecordBatch(
+        schema,
+        arrow.makeData({
+          type: new arrow.Struct(schema.fields),
+          length: values.length,
+          nullCount: 0,
+          children: [data],
+        }),
+      );
+    };
+    const table = new arrow.Table(schema, [batch(["a", "b"]), batch(["c"])]);
+
+    await expect(
+      fromTableToBuffer(table as Parameters<typeof fromTableToBuffer>[0]),
+    ).rejects.toThrow(/Ordered dictionary column grade/);
+  },
+);
+
 it("preserves field metadata from a provided schema", async function () {
   const jsonMetadata = new Map([["ARROW:extension:name", "lance.json"]]);
   const schema = new CurrentSchema([
