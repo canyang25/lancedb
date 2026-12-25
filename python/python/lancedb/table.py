@@ -467,6 +467,76 @@ def _resolve_column_type(schema: pa.Schema, column: str) -> Optional[pa.DataType
     return field.type if field is not None else None
 
 
+def _update_value_to_sql(value: Any, dtype: Optional[pa.DataType]) -> str:
+    """Serialize an update value, writing dicts as maps when the column is a map.
+
+    ``value_to_sql`` always renders a dict as ``named_struct``, which cannot be
+    cast to a map. Walk the destination type so nested map fields and list items
+    get the same treatment. Models are dumped first so serializers still run.
+    """
+    if dtype is None or value is None:
+        return value_to_sql(value)
+    if isinstance(value, pa.Scalar):
+        return value_to_sql(value)
+
+    if not isinstance(value, (Mapping, list, tuple)):
+        try:
+            import pydantic
+        except ImportError:  # pragma: no cover
+            pydantic = None
+        if pydantic is not None and isinstance(value, pydantic.BaseModel):
+            from .pydantic import model_to_dict
+
+            value = model_to_dict(value)
+
+    if pa.types.is_map(dtype) and isinstance(value, Mapping):
+        keys = list(value.keys())
+        values = list(value.values())
+        key_sql = ", ".join(_update_value_to_sql(key, dtype.key_type) for key in keys)
+        value_sql = ", ".join(
+            _update_value_to_sql(item, dtype.item_type) for item in values
+        )
+        return f"map([{key_sql}], [{value_sql}])"
+
+    if pa.types.is_struct(dtype) and isinstance(value, Mapping):
+        parts = []
+        for key, item in value.items():
+            field_index = dtype.get_field_index(str(key))
+            child_type = dtype.field(field_index).type if field_index >= 0 else None
+            parts.append(
+                f"{value_to_sql(str(key))}, {_update_value_to_sql(item, child_type)}"
+            )
+        return "named_struct(" + ", ".join(parts) + ")"
+
+    if (
+        (
+            pa.types.is_list(dtype)
+            or pa.types.is_large_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        )
+        and isinstance(value, (list, tuple))
+        and _type_contains_map(dtype.value_type)
+    ):
+        items = [_update_value_to_sql(item, dtype.value_type) for item in value]
+        return "make_array(" + ", ".join(items) + ")"
+
+    return value_to_sql(value)
+
+
+def _type_contains_map(dtype: pa.DataType) -> bool:
+    if pa.types.is_map(dtype):
+        return True
+    if pa.types.is_struct(dtype):
+        return any(_type_contains_map(field.type) for field in dtype)
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+    ):
+        return _type_contains_map(dtype.value_type)
+    return False
+
+
 def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
     dtype = _resolve_column_type(schema, column)
     if dtype is None:
@@ -13645,7 +13715,9 @@ class AsyncTable:
                             value, target_type=dtype
                         )
                         continue
-                updates_sql[name] = value_to_sql(value)
+                updates_sql[name] = _update_value_to_sql(
+                    value, _resolve_column_type(schema, name)
+                )
 
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:

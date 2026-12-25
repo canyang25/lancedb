@@ -6978,6 +6978,55 @@ def test_update_typed_map_arrow_scalar(mem_db: DBConnection, map_type, entries):
     assert actual.to_pylist() == [entries, entries]
 
 
+def test_update_dict_values_on_map_columns(mem_db: DBConnection):
+    from typing import Dict
+
+    from lancedb.pydantic import LanceModel
+
+    class Item(LanceModel):
+        id: int
+        attrs: Dict[str, int]
+
+    table = mem_db.create_table("items", schema=Item)
+    table.add([Item(id=1, attrs={"a": 1})])
+    table.update(where="id = 1", values={"attrs": {"b": 2, "c": 3}})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": [("b", 2), ("c", 3)]}]
+
+    table.update(where="id = 1", values={"attrs": {}})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "attrs": []}]
+
+
+def test_update_dict_values_nested_in_map_fields(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "info",
+                pa.struct([pa.field("labels", pa.map_(pa.string(), pa.int64()))]),
+            ),
+            pa.field("rows", pa.list_(pa.map_(pa.string(), pa.int64()))),
+        ]
+    )
+    table = mem_db.create_table(
+        "nested_maps",
+        pa.table(
+            {
+                "id": [1],
+                "info": [{"labels": [("a", 1)]}],
+                "rows": [[[("a", 1)]]],
+            },
+            schema=schema,
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={"info": {"labels": {"b": 2}}, "rows": [{"c": 3}]},
+    )
+    row = table.to_arrow().to_pylist()[0]
+    assert row["info"] == {"labels": [("b", 2)]}
+    assert row["rows"] == [[("c", 3)]]
+
+
 @pytest.mark.parametrize("use_arrow_scalar", [False, True])
 @pytest.mark.parametrize(
     "decimal_type, value",
